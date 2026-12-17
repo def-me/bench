@@ -1,0 +1,23 @@
+# Secondary storage paths
+data_root: /mnt/data/shyam/data/A2
+pheno_csv: /mnt/data/shyam/data/A2/A2_phenotypic.csv
+work_dir: /mnt/data/shyam/sohel/bench
+
+# Cloned repositories (relative to project root, or use absolute paths)
+repos:
+  brainiac: external/BrainIAC
+  brainsegfounder: external/BrainSegFounder
+  anatcl: external/AnatCL
+
+# Pretrained checkpoints
+checkpoints:
+  dir: src/checkpoints
+  brainiac: src/checkpoints/BrainIAC.ckpt
+  brainsegfounder: src/checkpoints/brainsegfounder.pt
+
+# Weights & Biases
+wandb:
+  enabled: true
+  base_url: https://api.forge.coreweave.com
+  entity: ibab-cng
+  project: austism-benchmark

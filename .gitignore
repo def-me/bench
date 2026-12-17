@@ -1,11 +1,27 @@
-# Folders
-external/AnatCL
-external/BrainIAC
-external/BrainSegFounder
+# Logs
+logs/
+*.log
 
-# Checkpoints
-src/checkpoints/*
-!src/checkpoints/anatcl_weights.py
+# Experiment tracking (Weights & Biases)
+wandb/
+
+# Preprocessed neuroimaging data
+preprocessed/
+
+# Model weights (by extension, so src/checkpoints/anatcl_weights.py stays tracked)
+*.ckpt
+*.pt
+*.pth
+
+# Heavy result arrays (keeps small summary CSVs tracked)
+results/*.npz
+
+# Optional — uncomment depending on your workflow (see below)
+external/
+templates/*.nii.gz
+results/
+manifest.csv
+
 
 # Python-generated files
 __pycache__/
