@@ -78,6 +78,29 @@ def extract_token(backbone: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return out[:, 0] if out.ndim == 3 else out
 
 
+def configure_trainable(backbone: nn.Module, unfreeze_blocks: int) -> list[nn.Module]:
+    for p in backbone.parameters():
+        p.requires_grad = False
+
+    if unfreeze_blocks == 0:
+        return []
+    if unfreeze_blocks < 0:
+        for p in backbone.parameters():
+            p.requires_grad = True
+        return [backbone]
+
+    vit = backbone.backbone if hasattr(backbone, "backbone") else backbone
+    if not hasattr(vit, "blocks") or not hasattr(vit, "norm"):
+        children = [n for n, _ in backbone.named_children()]
+        raise RuntimeError(f"Expected ViT with .blocks and .norm, found children: {children}")
+
+    targets = list(vit.blocks[-unfreeze_blocks:]) + [vit.norm]
+    for mod in targets:
+        for p in mod.parameters():
+            p.requires_grad = True
+    return targets
+
+
 class MRIDataset(Dataset):
     def __init__(self, df: pd.DataFrame, transform):
         self.records = [
@@ -144,6 +167,12 @@ def main():
     parser.add_argument("--t_mult", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--freeze", action="store_true", help="Freeze ViT backbone (native linear probe)")
+    parser.add_argument(
+        "--unfreeze_blocks",
+        type=int,
+        default=2,
+        help="Last N ViT blocks + final norm to unfreeze (0=linear probe, -1=full)",
+    )
     parser.add_argument("--num_workers", type=int, default=4)
     args = parser.parse_args()
 
@@ -178,17 +207,26 @@ def main():
         print(f"[BrainIAC] Saved features {X.shape}")
         return
 
-    run_name = "brainiac-linear-probe" if args.freeze else "brainiac-finetune"
+    unfreeze_blocks = 0 if args.freeze else args.unfreeze_blocks
+    if unfreeze_blocks == 0:
+        run_name = "brainiac-linear-probe"
+    elif unfreeze_blocks < 0:
+        run_name = "brainiac-finetune-full"
+    else:
+        run_name = f"brainiac-finetune-b{unfreeze_blocks}"
     init_wandb(args.config, run_name=run_name, args=args)
 
-    if args.freeze:
-        for p in backbone.parameters():
-            p.requires_grad = False
+    unfrozen_modules = configure_trainable(backbone, unfreeze_blocks)
 
     head = nn.Sequential(
         nn.Dropout(args.dropout),
         nn.Linear(768, 1),
     ).to(device)
+
+    n_bb = sum(p.numel() for p in backbone.parameters() if p.requires_grad)
+    n_all = sum(p.numel() for p in backbone.parameters())
+    n_head = sum(p.numel() for p in head.parameters())
+    print(f"[BrainIAC] unfreeze_blocks={unfreeze_blocks} | backbone trainable: {n_bb:,}/{n_all:,} | head: {n_head:,}")
 
     trainable_params = [p for p in [*backbone.parameters(), *head.parameters()] if p.requires_grad]
     optimizer = torch.optim.Adam(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
@@ -214,7 +252,9 @@ def main():
     }
 
     for epoch in range(1, args.epochs + 1):
-        backbone.eval() if args.freeze else backbone.train()
+        backbone.eval()
+        for mod in unfrozen_modules:
+            mod.train()
         head.train()
         train_loss = 0.0
 

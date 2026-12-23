@@ -14,7 +14,8 @@ preprocessed/
 *.pth
 
 # Heavy result arrays (keeps small summary CSVs tracked)
-results/*.npz
+*.npz
+*csv
 
 # Optional — uncomment depending on your workflow (see below)
 external/

@@ -58,6 +58,32 @@ def init_wandb(cfg_path: Path, run_name: str, args: argparse.Namespace):
     )
 
 
+def configure_trainable(backbone: nn.Module, unfreeze: str) -> list[nn.Module]:
+    for p in backbone.parameters():
+        p.requires_grad = False
+
+    if unfreeze == "none":
+        return []
+    if unfreeze == "all":
+        for p in backbone.parameters():
+            p.requires_grad = True
+        return [backbone]
+
+    matched = [
+        mod for name, mod in backbone.named_modules()
+        if name == unfreeze or name.endswith(f".{unfreeze}")
+    ]
+    if not matched:
+        candidates = [n for n, _ in backbone.named_modules() if "layer4" in n][:10]
+        raise RuntimeError(
+            f"No module matched --unfreeze={unfreeze!r}. layer4 candidates: {candidates}"
+        )
+    for mod in matched:
+        for p in mod.parameters():
+            p.requires_grad = True
+    return matched
+
+
 class AnatCLDataset(Dataset):
     def __init__(self, df: pd.DataFrame):
         self.paths = df["anatcl_path"].tolist()
@@ -98,6 +124,12 @@ def main():
     parser.add_argument("--hidden_dim", type=int, default=128)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument(
+        "--unfreeze",
+        choices=["none", "layer4.1", "layer4", "all"],
+        default="layer4.1",
+        help="Backbone scope to unfreeze for fine-tuning",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -111,7 +143,7 @@ def main():
 
     tag = f"anatcl_{args.descriptor}_f{args.fold}"
     if args.mode == "finetune":
-        init_wandb(args.config, run_name=f"{tag}-finetune", args=args)
+        init_wandb(args.config, run_name=f"{tag}-finetune-{args.unfreeze}", args=args)
 
     backbone, _ = get_anatcl_weights(
         descriptor=args.descriptor,
@@ -139,8 +171,12 @@ def main():
         print(f"[{tag}] Saved features {X.shape}")
         return
 
+    backbone.eval()
     with torch.no_grad():
         feat_dim = backbone(torch.zeros(1, 1, 121, 128, 121, device=device)).shape[-1]
+
+    unfrozen_modules = configure_trainable(backbone, args.unfreeze)
+    trainable_backbone = [p for p in backbone.parameters() if p.requires_grad]
 
     head = nn.Sequential(
         nn.Linear(feat_dim, args.hidden_dim),
@@ -149,8 +185,13 @@ def main():
         nn.Linear(args.hidden_dim, 1),
     ).to(device)
 
+    n_bb = sum(p.numel() for p in trainable_backbone)
+    n_all = sum(p.numel() for p in backbone.parameters())
+    n_head = sum(p.numel() for p in head.parameters())
+    print(f"[{tag}] unfreeze={args.unfreeze} | backbone trainable: {n_bb:,}/{n_all:,} | head: {n_head:,}")
+
     optimizer = torch.optim.Adam(
-        [*backbone.parameters(), *head.parameters()],
+        [*trainable_backbone, *head.parameters()],
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
@@ -171,7 +212,9 @@ def main():
     }
 
     for epoch in range(1, args.epochs + 1):
-        backbone.train()
+        backbone.eval()
+        for mod in unfrozen_modules:
+            mod.train()
         head.train()
         train_loss = 0.0
         for imgs, labels in train_loader:

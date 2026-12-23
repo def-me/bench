@@ -110,6 +110,18 @@ class BrainSegFounderClassifier(nn.Module):
         return self.head(self.extract_features(x)).squeeze(-1)
 
 
+def configure_trainable(model: BrainSegFounderClassifier, unfreeze: str) -> list[nn.Module]:
+    for p in model.swin_unetr.parameters():
+        p.requires_grad = False
+
+    if unfreeze == "none":
+        return []
+    target = model.swin_unetr.swinViT if unfreeze == "all" else model.swin_unetr.swinViT.layers4
+    for p in target.parameters():
+        p.requires_grad = True
+    return [target]
+
+
 class MRIDataset(Dataset):
     def __init__(self, df: pd.DataFrame, transform):
         self.records = [
@@ -173,6 +185,12 @@ def main():
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--max_grad_norm", type=float, default=5.0)
     parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument(
+        "--unfreeze",
+        choices=["none", "layers4", "all"],
+        default="layers4",
+        help="SwinViT scope to unfreeze for classification fine-tuning",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -209,9 +227,17 @@ def main():
         print(f"[BrainSegFounder] Saved features {X.shape}")
         return
 
-    init_wandb(args.config, run_name="brainsegfounder-finetune", args=args)
+    init_wandb(args.config, run_name=f"brainsegfounder-finetune-{args.unfreeze}", args=args)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    unfrozen_modules = configure_trainable(model, args.unfreeze)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
+    n_enc = sum(p.numel() for p in model.swin_unetr.swinViT.parameters() if p.requires_grad)
+    n_enc_all = sum(p.numel() for p in model.swin_unetr.swinViT.parameters())
+    n_head = sum(p.numel() for p in model.head.parameters())
+    print(f"[BrainSegFounder] unfreeze={args.unfreeze} | swinViT trainable: {n_enc:,}/{n_enc_all:,} | head: {n_head:,}")
+
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     warmup_epochs = min(args.warmup_epochs, max(1, args.epochs - 1))
     warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1e-2, end_factor=1.0, total_iters=warmup_epochs)
     cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs - warmup_epochs))
@@ -234,7 +260,10 @@ def main():
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     for epoch in range(1, args.epochs + 1):
-        model.train()
+        model.eval()
+        for mod in unfrozen_modules:
+            mod.train()
+        model.head.train()
         train_loss = 0.0
         for imgs, labels in train_loader:
             optimizer.zero_grad()
@@ -244,7 +273,7 @@ def main():
                 loss = criterion(model(imgs), labels)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
             scaler.step(optimizer)
             scaler.update()
             train_loss += loss.item() * len(labels)
