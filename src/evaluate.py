@@ -1,18 +1,20 @@
 import argparse
+import sys
 from pathlib import Path
-import yaml
+
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
-from sklearn.svm import SVC
+from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
 from sklearn.neural_network import MLPClassifier
-from sklearn.metrics import roc_auc_score, balanced_accuracy_score, f1_score
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 
-import os
-import wandb
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from bench_utils import REPO_ROOT, init_wandb, load_work_paths, load_yaml  # noqa: E402
 
 
 def metrics_dict(model_name: str, head_name: str, y_true: np.ndarray, y_prob: np.ndarray) -> dict:
@@ -24,6 +26,16 @@ def metrics_dict(model_name: str, head_name: str, y_true: np.ndarray, y_prob: np
         "Balanced_Acc": round(float(balanced_accuracy_score(y_true, y_pred)), 4),
         "F1": round(float(f1_score(y_true, y_pred)), 4),
     }
+
+
+def _select_best_clf(candidates, X_tr, y_tr, X_va, y_va):
+    best_clf, best_auc = None, -1.0
+    for clf in candidates:
+        clf.fit(X_tr, y_tr)
+        auc = roc_auc_score(y_va, clf.predict_proba(X_va)[:, 1])
+        if auc > best_auc:
+            best_auc, best_clf = auc, clf
+    return best_clf
 
 
 def eval_feature_file(npz_path: Path) -> list[dict]:
@@ -38,34 +50,27 @@ def eval_feature_file(npz_path: Path) -> list[dict]:
     X_te = scaler.transform(X[te])
     y_tr, y_va, y_te = y[tr], y[va], y[te]
 
+    lr_candidates = [
+        LogisticRegression(C=c, max_iter=2000, class_weight="balanced", random_state=42)
+        for c in [1e-3, 1e-2, 1e-1, 1.0, 10.0]
+    ]
+    svm_candidates = [
+        SVC(C=c, kernel="linear", probability=True, class_weight="balanced", random_state=42)
+        for c in [1e-3, 1e-2, 1e-1, 1.0]
+    ]
+    mlp_candidates = [
+        MLPClassifier(hidden_layer_sizes=(128,), alpha=alpha, max_iter=300, early_stopping=True, random_state=42)
+        for alpha in [1e-3, 1e-2, 1e-1]
+    ]
+
     results = []
-
-    best_lr, best_auc = None, -1.0
-    for c in [1e-3, 1e-2, 1e-1, 1.0, 10.0]:
-        clf = LogisticRegression(C=c, max_iter=2000, class_weight="balanced", random_state=42)
-        clf.fit(X_tr, y_tr)
-        auc = roc_auc_score(y_va, clf.predict_proba(X_va)[:, 1])
-        if auc > best_auc:
-            best_auc, best_lr = auc, clf
-    results.append(metrics_dict(backbone_name, "LogisticRegression", y_te, best_lr.predict_proba(X_te)[:, 1]))
-
-    best_svm, best_auc = None, -1.0
-    for c in [1e-3, 1e-2, 1e-1, 1.0]:
-        clf = SVC(C=c, kernel="linear", probability=True, class_weight="balanced", random_state=42)
-        clf.fit(X_tr, y_tr)
-        auc = roc_auc_score(y_va, clf.predict_proba(X_va)[:, 1])
-        if auc > best_auc:
-            best_auc, best_svm = auc, clf
-    results.append(metrics_dict(backbone_name, "LinearSVM", y_te, best_svm.predict_proba(X_te)[:, 1]))
-
-    best_mlp, best_auc = None, -1.0
-    for alpha in [1e-3, 1e-2, 1e-1]:
-        clf = MLPClassifier(hidden_layer_sizes=(128,), alpha=alpha, max_iter=300, early_stopping=True, random_state=42)
-        clf.fit(X_tr, y_tr)
-        auc = roc_auc_score(y_va, clf.predict_proba(X_va)[:, 1])
-        if auc > best_auc:
-            best_auc, best_mlp = auc, clf
-    results.append(metrics_dict(backbone_name, "MLP(128)", y_te, best_mlp.predict_proba(X_te)[:, 1]))
+    for head_name, candidates in [
+        ("LogisticRegression", lr_candidates),
+        ("LinearSVM", svm_candidates),
+        ("MLP(128)", mlp_candidates),
+    ]:
+        clf = _select_best_clf(candidates, X_tr, y_tr, X_va, y_va)
+        results.append(metrics_dict(backbone_name, head_name, y_te, clf.predict_proba(X_te)[:, 1]))
 
     return results
 
@@ -77,11 +82,8 @@ def main():
     parser.add_argument("--only", choices=["all", "features", "finetune"], default="all")
     args = parser.parse_args()
 
-    if args.results_dir:
-        results_dir = args.results_dir
-    else:
-        cfg = yaml.safe_load(args.config.read_text()) or {}
-        results_dir = Path(cfg["work_dir"]) / "results"
+    cfg = load_yaml(args.config)
+    results_dir = args.results_dir or load_work_paths(cfg)[1]
 
     rows = []
     if args.only in ("all", "features"):
@@ -99,18 +101,10 @@ def main():
     out_csv = "benchmark_summary.csv" if args.only == "all" else f"{args.only}_summary.csv"
     summary.to_csv(results_dir / out_csv, index=False)
 
-    cfg = yaml.safe_load(args.config.read_text()) or {}
-    wb = cfg.get("wandb", {})
-    if wb.get("base_url"):
-        os.environ.setdefault("WANDB_BASE_URL", wb["base_url"])
+    import wandb
 
     run_name = "probe-evaluation" if args.only == "all" else f"{args.only}-evaluation"
-    wandb.init(
-        entity=wb.get("entity"),
-        project=wb.get("project", "abide2-benchmark"),
-        name=run_name,
-        mode="online" if wb.get("enabled", True) else "disabled",
-    )
+    init_wandb(cfg, run_name=run_name)
     wandb.log({"benchmark_summary": wandb.Table(dataframe=summary)})
     for _, r in summary.iterrows():
         prefix = f"{r['Backbone']}/{r['Classifier']}"

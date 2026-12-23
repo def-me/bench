@@ -1,42 +1,36 @@
 import argparse
-import os
 import sys
 from pathlib import Path
-import yaml
+
+import nibabel as nib
 import numpy as np
 import pandas as pd
-import nibabel as nib
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 from torchvision import transforms
-from sklearn.metrics import roc_auc_score
-import wandb
 
 SRC_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from bench_utils import REPO_ROOT, init_wandb, load_work_paths, load_yaml, resolve_path  # noqa: E402
 from checkpoints.anatcl_weights import get_anatcl_weights  # noqa: E402
-
-
-def resolve_path(p: str) -> Path:
-    path = Path(p)
-    return path if path.is_absolute() else REPO_ROOT / path
+from finetune_utils import set_requires_grad  # noqa: E402
+from train_utils import extract_and_save_features, run_binary_finetune  # noqa: E402
 
 
 def load_config(cfg_path: Path) -> dict:
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    work_dir = Path(cfg["work_dir"])
+    cfg = load_yaml(cfg_path)
+    manifest, out_dir = load_work_paths(cfg)
     return {
         "ckpt_dir": resolve_path(cfg.get("checkpoints", {}).get("dir", "src/checkpoints")),
-        "manifest": work_dir / "manifest.csv",
-        "out_dir": work_dir / "results",
+        "manifest": manifest,
+        "out_dir": out_dir,
     }
 
 
-def init_wandb(cfg_path: Path, run_name: str, args: argparse.Namespace):
+def _sanitize_sys_modules() -> None:
     for mod in list(sys.modules.values()):
         if not isinstance(getattr(mod, "__file__", None), (str, bytes, type(None))):
             try:
@@ -44,29 +38,14 @@ def init_wandb(cfg_path: Path, run_name: str, args: argparse.Namespace):
             except Exception:
                 pass
 
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    wb = cfg.get("wandb", {})
-    if wb.get("base_url"):
-        os.environ.setdefault("WANDB_BASE_URL", wb["base_url"])
-    run_cfg = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    return wandb.init(
-        entity=wb.get("entity"),
-        project=wb.get("project", "abide2-benchmark"),
-        name=run_name,
-        config=run_cfg,
-        mode="online" if wb.get("enabled", True) else "disabled",
-    )
-
 
 def configure_trainable(backbone: nn.Module, unfreeze: str) -> list[nn.Module]:
-    for p in backbone.parameters():
-        p.requires_grad = False
+    set_requires_grad(backbone, False)
 
     if unfreeze == "none":
         return []
     if unfreeze == "all":
-        for p in backbone.parameters():
-            p.requires_grad = True
+        set_requires_grad(backbone, True)
         return [backbone]
 
     matched = [
@@ -79,8 +58,7 @@ def configure_trainable(backbone: nn.Module, unfreeze: str) -> list[nn.Module]:
             f"No module matched --unfreeze={unfreeze!r}. layer4 candidates: {candidates}"
         )
     for mod in matched:
-        for p in mod.parameters():
-            p.requires_grad = True
+        set_requires_grad(mod, True)
     return matched
 
 
@@ -143,6 +121,7 @@ def main():
 
     tag = f"anatcl_{args.descriptor}_f{args.fold}"
     if args.mode == "finetune":
+        _sanitize_sys_modules()
         init_wandb(args.config, run_name=f"{tag}-finetune-{args.unfreeze}", args=args)
 
     backbone, _ = get_anatcl_weights(
@@ -153,22 +132,17 @@ def main():
     )
 
     if args.mode == "extract":
-        loader = DataLoader(AnatCLDataset(df), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-        backbone.eval()
-        feats = []
-        with torch.no_grad():
-            for imgs, _ in loader:
-                feats.append(backbone(imgs.to(device)).cpu().numpy())
-        X = np.concatenate(feats, axis=0)
-        np.savez(
-            out_dir / f"{tag}_features.npz",
-            X=X,
-            y=df["label"].to_numpy(),
-            split=df["split"].to_numpy(),
-            site=df["SITE_ID"].to_numpy(),
-            sub_id=df["SUB_ID"].to_numpy(),
+        extract_and_save_features(
+            dataset=AnatCLDataset(df),
+            eval_module=backbone,
+            feature_fn=backbone,
+            df=df,
+            out_path=out_dir / f"{tag}_features.npz",
+            device=device,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            log_tag=tag,
         )
-        print(f"[{tag}] Saved features {X.shape}")
         return
 
     backbone.eval()
@@ -196,84 +170,24 @@ def main():
         weight_decay=args.weight_decay,
     )
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
-    criterion = nn.BCEWithLogitsLoss()
 
-    use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-
-    train_loader = DataLoader(AnatCLDataset(df[df["split"] == "train"]), batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers)
-    val_loader = DataLoader(AnatCLDataset(df[df["split"] == "val"]), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-    test_loader = DataLoader(AnatCLDataset(df[df["split"] == "test"]), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-
-    best_auc = -1.0
-    best_state = {
-        "backbone": {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()},
-        "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()},
-    }
-
-    for epoch in range(1, args.epochs + 1):
-        backbone.eval()
-        for mod in unfrozen_modules:
-            mod.train()
-        head.train()
-        train_loss = 0.0
-        for imgs, labels in train_loader:
-            optimizer.zero_grad()
-            imgs = imgs.to(device, non_blocking=True)
-            labels = labels.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                logits = head(backbone(imgs)).squeeze(-1)
-                loss = criterion(logits, labels)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            train_loss += loss.item() * len(labels)
-
-        scheduler.step()
-        train_loss /= len(train_loader.dataset)
-
-        backbone.eval()
-        head.eval()
-        val_probs, val_y = [], []
-        with torch.no_grad():
-            for imgs, labels in val_loader:
-                imgs = imgs.to(device, non_blocking=True)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    probs = torch.sigmoid(head(backbone(imgs)).squeeze(-1))
-                val_probs.extend(probs.float().cpu().numpy())
-                val_y.extend(labels.numpy())
-
-        auc = roc_auc_score(val_y, val_probs)
-        current_lr = optimizer.param_groups[0]["lr"]
-        print(f"Epoch {epoch:02d}/{args.epochs} | LR: {current_lr:.2e} | Train Loss: {train_loss:.4f} | Val AUROC: {auc:.4f}")
-        wandb.log({"epoch": epoch, "lr": current_lr, "train/loss": train_loss, "val/auroc": auc})
-
-        if auc > best_auc:
-            best_auc = auc
-            best_state = {
-                "backbone": {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()},
-                "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()},
-            }
-
-    backbone.load_state_dict(best_state["backbone"])
-    head.load_state_dict(best_state["head"])
-    backbone.eval()
-    head.eval()
-    test_probs, test_y = [], []
-    with torch.no_grad():
-        for imgs, labels in test_loader:
-            imgs = imgs.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                probs = torch.sigmoid(head(backbone(imgs)).squeeze(-1))
-            test_probs.extend(probs.float().cpu().numpy())
-            test_y.extend(labels.numpy())
-
-    test_auc = roc_auc_score(test_y, test_probs)
-    print(f"[{tag}] Best Val AUROC: {best_auc:.4f} | Test AUROC: {test_auc:.4f}")
-    wandb.log({"val/best_auroc": best_auc, "test/auroc": test_auc})
-    wandb.finish()
-
-    np.savez(out_dir / f"{tag}_finetune_preds.npz", y_true=np.array(test_y), y_prob=np.array(test_probs))
+    run_binary_finetune(
+        model_parts={"backbone": backbone, "head": head},
+        train_modules=[*unfrozen_modules, head],
+        logits_fn=lambda imgs: head(backbone(imgs)).squeeze(-1),
+        train_ds=AnatCLDataset(df[df["split"] == "train"]),
+        val_ds=AnatCLDataset(df[df["split"] == "val"]),
+        test_ds=AnatCLDataset(df[df["split"] == "test"]),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        device=device,
+        out_path=out_dir / f"{tag}_finetune_preds.npz",
+        log_tag=tag,
+        epoch_width=2,
+    )
 
 
 if __name__ == "__main__":

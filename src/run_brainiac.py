@@ -1,62 +1,43 @@
 import argparse
-import os
 import sys
 from pathlib import Path
-import yaml
-import numpy as np
+
 import pandas as pd
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-from sklearn.metrics import roc_auc_score
-import wandb
 from monai.transforms import (
     Compose,
-    LoadImaged,
     EnsureChannelFirstd,
-    Orientationd,
-    Resized,
+    EnsureTyped,
+    LoadImaged,
     NormalizeIntensityd,
+    Orientationd,
+    RandAdjustContrastd,
     RandAffined,
     RandFlipd,
-    RandGaussianSmoothd,
     RandGaussianNoised,
-    RandAdjustContrastd,
-    EnsureTyped,
+    RandGaussianSmoothd,
+    Resized,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-
-def resolve_path(p: str) -> Path:
-    path = Path(p)
-    return path if path.is_absolute() else REPO_ROOT / path
+from bench_utils import REPO_ROOT, init_wandb, load_work_paths, load_yaml, resolve_path  # noqa: E402
+from finetune_utils import set_requires_grad  # noqa: E402
+from train_utils import MRIDataset, extract_and_save_features, run_binary_finetune  # noqa: E402
 
 
 def load_config(cfg_path: Path) -> dict:
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    work_dir = Path(cfg["work_dir"])
+    cfg = load_yaml(cfg_path)
+    manifest, out_dir = load_work_paths(cfg)
     return {
         "repo": resolve_path(cfg.get("repos", {}).get("brainiac", "external/BrainIAC")),
         "ckpt": resolve_path(cfg.get("checkpoints", {}).get("brainiac", "src/checkpoints/BrainIAC.ckpt")),
-        "manifest": work_dir / "manifest.csv",
-        "out_dir": work_dir / "results",
+        "manifest": manifest,
+        "out_dir": out_dir,
     }
-
-
-def init_wandb(cfg_path: Path, run_name: str, args: argparse.Namespace):
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    wb = cfg.get("wandb", {})
-    if wb.get("base_url"):
-        os.environ.setdefault("WANDB_BASE_URL", wb["base_url"])
-    run_cfg = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    return wandb.init(
-        entity=wb.get("entity"),
-        project=wb.get("project", "abide2-benchmark"),
-        name=run_name,
-        config=run_cfg,
-        mode="online" if wb.get("enabled", True) else "disabled",
-    )
 
 
 def build_brainiac_backbone(repo_dir: Path, ckpt_path: Path, device: torch.device) -> nn.Module:
@@ -79,14 +60,12 @@ def extract_token(backbone: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 
 def configure_trainable(backbone: nn.Module, unfreeze_blocks: int) -> list[nn.Module]:
-    for p in backbone.parameters():
-        p.requires_grad = False
+    set_requires_grad(backbone, False)
 
     if unfreeze_blocks == 0:
         return []
     if unfreeze_blocks < 0:
-        for p in backbone.parameters():
-            p.requires_grad = True
+        set_requires_grad(backbone, True)
         return [backbone]
 
     vit = backbone.backbone if hasattr(backbone, "backbone") else backbone
@@ -96,25 +75,8 @@ def configure_trainable(backbone: nn.Module, unfreeze_blocks: int) -> list[nn.Mo
 
     targets = list(vit.blocks[-unfreeze_blocks:]) + [vit.norm]
     for mod in targets:
-        for p in mod.parameters():
-            p.requires_grad = True
+        set_requires_grad(mod, True)
     return targets
-
-
-class MRIDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, transform):
-        self.records = [
-            {"image": row["mni_brain_path"], "label": int(row["label"])}
-            for _, row in df.iterrows()
-        ]
-        self.transform = transform
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, idx):
-        item = self.transform(self.records[idx])
-        return item["image"], torch.tensor(item["label"], dtype=torch.float32)
 
 
 def get_eval_transforms():
@@ -189,22 +151,17 @@ def main():
     backbone = build_brainiac_backbone(cfg["repo"], ckpt, device)
 
     if args.mode == "extract":
-        loader = DataLoader(MRIDataset(df, eval_tf), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-        backbone.eval()
-        feats = []
-        with torch.no_grad():
-            for imgs, _ in loader:
-                feats.append(extract_token(backbone, imgs.to(device)).cpu().numpy())
-        X = np.concatenate(feats, axis=0)
-        np.savez(
-            out_dir / "brainiac_features.npz",
-            X=X,
-            y=df["label"].to_numpy(),
-            split=df["split"].to_numpy(),
-            site=df["SITE_ID"].to_numpy(),
-            sub_id=df["SUB_ID"].to_numpy(),
+        extract_and_save_features(
+            dataset=MRIDataset(df, eval_tf),
+            eval_module=backbone,
+            feature_fn=lambda x: extract_token(backbone, x),
+            df=df,
+            out_path=out_dir / "brainiac_features.npz",
+            device=device,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            log_tag="BrainIAC",
         )
-        print(f"[BrainIAC] Saved features {X.shape}")
         return
 
     unfreeze_blocks = 0 if args.freeze else args.unfreeze_blocks
@@ -231,90 +188,24 @@ def main():
     trainable_params = [p for p in [*backbone.parameters(), *head.parameters()] if p.requires_grad]
     optimizer = torch.optim.Adam(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=args.t0, T_mult=args.t_mult)
-    criterion = nn.BCEWithLogitsLoss()
 
-    use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-
-    train_loader = DataLoader(
-        MRIDataset(df[df["split"] == "train"], get_train_transforms()),
+    run_binary_finetune(
+        model_parts={"backbone": backbone, "head": head},
+        train_modules=[*unfrozen_modules, head],
+        logits_fn=lambda imgs: head(extract_token(backbone, imgs)).squeeze(-1),
+        train_ds=MRIDataset(df[df["split"] == "train"], get_train_transforms()),
+        val_ds=MRIDataset(df[df["split"] == "val"], eval_tf),
+        test_ds=MRIDataset(df[df["split"] == "test"], eval_tf),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        epochs=args.epochs,
         batch_size=args.batch_size,
-        shuffle=True,
         num_workers=args.num_workers,
+        device=device,
+        out_path=out_dir / "brainiac_finetune_preds.npz",
+        log_tag="BrainIAC",
+        epoch_width=3,
     )
-    val_loader = DataLoader(MRIDataset(df[df["split"] == "val"], eval_tf), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-    test_loader = DataLoader(MRIDataset(df[df["split"] == "test"], eval_tf), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-
-    best_auc = -1.0
-    best_state = {
-        "backbone": {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()},
-        "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()},
-    }
-
-    for epoch in range(1, args.epochs + 1):
-        backbone.eval()
-        for mod in unfrozen_modules:
-            mod.train()
-        head.train()
-        train_loss = 0.0
-
-        for imgs, labels in train_loader:
-            optimizer.zero_grad()
-            imgs = imgs.to(device, non_blocking=True)
-            labels = labels.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                logits = head(extract_token(backbone, imgs)).squeeze(-1)
-                loss = criterion(logits, labels)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            train_loss += loss.item() * len(labels)
-
-        scheduler.step()
-        train_loss /= len(train_loader.dataset)
-
-        backbone.eval()
-        head.eval()
-        val_probs, val_y = [], []
-        with torch.no_grad():
-            for imgs, labels in val_loader:
-                imgs = imgs.to(device, non_blocking=True)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    probs = torch.sigmoid(head(extract_token(backbone, imgs)).squeeze(-1))
-                val_probs.extend(probs.float().cpu().numpy())
-                val_y.extend(labels.numpy())
-
-        auc = roc_auc_score(val_y, val_probs)
-        current_lr = optimizer.param_groups[0]["lr"]
-        print(f"Epoch {epoch:03d}/{args.epochs} | LR: {current_lr:.2e} | Train Loss: {train_loss:.4f} | Val AUROC: {auc:.4f}")
-        wandb.log({"epoch": epoch, "lr": current_lr, "train/loss": train_loss, "val/auroc": auc})
-
-        if auc > best_auc:
-            best_auc = auc
-            best_state = {
-                "backbone": {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()},
-                "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()},
-            }
-
-    backbone.load_state_dict(best_state["backbone"])
-    head.load_state_dict(best_state["head"])
-    backbone.eval()
-    head.eval()
-    test_probs, test_y = [], []
-    with torch.no_grad():
-        for imgs, labels in test_loader:
-            imgs = imgs.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                probs = torch.sigmoid(head(extract_token(backbone, imgs)).squeeze(-1))
-            test_probs.extend(probs.float().cpu().numpy())
-            test_y.extend(labels.numpy())
-
-    test_auc = roc_auc_score(test_y, test_probs)
-    print(f"[BrainIAC] Best Val AUROC: {best_auc:.4f} | Test AUROC: {test_auc:.4f}")
-    wandb.log({"val/best_auroc": best_auc, "test/auroc": test_auc})
-    wandb.finish()
-
-    np.savez(out_dir / "brainiac_finetune_preds.npz", y_true=np.array(test_y), y_prob=np.array(test_probs))
 
 
 if __name__ == "__main__":

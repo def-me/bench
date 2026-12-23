@@ -1,65 +1,46 @@
 import argparse
-import os
 import sys
 from pathlib import Path
-import yaml
-import numpy as np
+
 import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
-from sklearn.metrics import roc_auc_score
-import wandb
 from monai.networks.nets import SwinUNETR
 from monai.transforms import (
     Compose,
-    LoadImaged,
-    EnsureChannelFirstd,
-    Orientationd,
-    Spacingd,
     CropForegroundd,
+    EnsureChannelFirstd,
+    EnsureTyped,
+    LoadImaged,
     NormalizeIntensityd,
-    Resized,
+    Orientationd,
     RandFlipd,
     RandRotate90d,
     RandScaleIntensityd,
     RandShiftIntensityd,
-    EnsureTyped,
+    Resized,
+    Spacingd,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-
-def resolve_path(p: str) -> Path:
-    path = Path(p)
-    return path if path.is_absolute() else REPO_ROOT / path
+from bench_utils import REPO_ROOT, init_wandb, load_work_paths, load_yaml, resolve_path  # noqa: E402
+from finetune_utils import set_requires_grad  # noqa: E402
+from train_utils import MRIDataset, extract_and_save_features, run_binary_finetune  # noqa: E402
 
 
 def load_config(cfg_path: Path) -> dict:
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    work_dir = Path(cfg["work_dir"])
+    cfg = load_yaml(cfg_path)
+    manifest, out_dir = load_work_paths(cfg)
     return {
         "repo": resolve_path(cfg.get("repos", {}).get("brainsegfounder", "external/BrainSegFounder")),
         "ckpt": resolve_path(cfg.get("checkpoints", {}).get("brainsegfounder", "src/checkpoints/brainsegfounder.pt")),
-        "manifest": work_dir / "manifest.csv",
-        "out_dir": work_dir / "results",
+        "manifest": manifest,
+        "out_dir": out_dir,
     }
-
-
-def init_wandb(cfg_path: Path, run_name: str, args: argparse.Namespace):
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    wb = cfg.get("wandb", {})
-    if wb.get("base_url"):
-        os.environ.setdefault("WANDB_BASE_URL", wb["base_url"])
-    run_cfg = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    return wandb.init(
-        entity=wb.get("entity"),
-        project=wb.get("project", "abide2-benchmark"),
-        name=run_name,
-        config=run_cfg,
-        mode="online" if wb.get("enabled", True) else "disabled",
-    )
 
 
 class BrainSegFounderClassifier(nn.Module):
@@ -111,31 +92,13 @@ class BrainSegFounderClassifier(nn.Module):
 
 
 def configure_trainable(model: BrainSegFounderClassifier, unfreeze: str) -> list[nn.Module]:
-    for p in model.swin_unetr.parameters():
-        p.requires_grad = False
+    set_requires_grad(model.swin_unetr, False)
 
     if unfreeze == "none":
         return []
     target = model.swin_unetr.swinViT if unfreeze == "all" else model.swin_unetr.swinViT.layers4
-    for p in target.parameters():
-        p.requires_grad = True
+    set_requires_grad(target, True)
     return [target]
-
-
-class MRIDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, transform):
-        self.records = [
-            {"image": row["mni_brain_path"], "label": int(row["label"])}
-            for _, row in df.iterrows()
-        ]
-        self.transform = transform
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, idx):
-        item = self.transform(self.records[idx])
-        return item["image"], torch.tensor(item["label"], dtype=torch.float32)
 
 
 def get_eval_transforms():
@@ -209,22 +172,17 @@ def main():
     model = BrainSegFounderClassifier(ckpt, dropout=args.dropout).to(device)
 
     if args.mode == "extract":
-        loader = DataLoader(MRIDataset(df, eval_tf), batch_size=8, shuffle=False, num_workers=args.num_workers)
-        model.eval()
-        feats = []
-        with torch.no_grad():
-            for imgs, _ in loader:
-                feats.append(model.extract_features(imgs.to(device)).cpu().numpy())
-        X = np.concatenate(feats, axis=0)
-        np.savez(
-            out_dir / "brainsegfounder_features.npz",
-            X=X,
-            y=df["label"].to_numpy(),
-            split=df["split"].to_numpy(),
-            site=df["SITE_ID"].to_numpy(),
-            sub_id=df["SUB_ID"].to_numpy(),
+        extract_and_save_features(
+            dataset=MRIDataset(df, eval_tf),
+            eval_module=model,
+            feature_fn=model.extract_features,
+            df=df,
+            out_path=out_dir / "brainsegfounder_features.npz",
+            device=device,
+            batch_size=8,
+            num_workers=args.num_workers,
+            log_tag="BrainSegFounder",
         )
-        print(f"[BrainSegFounder] Saved features {X.shape}")
         return
 
     init_wandb(args.config, run_name=f"brainsegfounder-finetune-{args.unfreeze}", args=args)
@@ -242,81 +200,25 @@ def main():
     warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1e-2, end_factor=1.0, total_iters=warmup_epochs)
     cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs - warmup_epochs))
     scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_epochs])
-    criterion = nn.BCEWithLogitsLoss()
 
-    use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-
-    train_loader = DataLoader(
-        MRIDataset(df[df["split"] == "train"], get_train_transforms()),
+    run_binary_finetune(
+        model_parts={"model": model},
+        train_modules=[*unfrozen_modules, model.head],
+        logits_fn=model,
+        train_ds=MRIDataset(df[df["split"] == "train"], get_train_transforms()),
+        val_ds=MRIDataset(df[df["split"] == "val"], eval_tf),
+        test_ds=MRIDataset(df[df["split"] == "test"], eval_tf),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        epochs=args.epochs,
         batch_size=args.batch_size,
-        shuffle=True,
         num_workers=args.num_workers,
+        device=device,
+        out_path=out_dir / "brainsegfounder_finetune_preds.npz",
+        log_tag="BrainSegFounder",
+        epoch_width=3,
+        max_grad_norm=args.max_grad_norm,
     )
-    val_loader = DataLoader(MRIDataset(df[df["split"] == "val"], eval_tf), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-    test_loader = DataLoader(MRIDataset(df[df["split"] == "test"], eval_tf), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-
-    best_auc = -1.0
-    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-
-    for epoch in range(1, args.epochs + 1):
-        model.eval()
-        for mod in unfrozen_modules:
-            mod.train()
-        model.head.train()
-        train_loss = 0.0
-        for imgs, labels in train_loader:
-            optimizer.zero_grad()
-            imgs = imgs.to(device, non_blocking=True)
-            labels = labels.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                loss = criterion(model(imgs), labels)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
-            train_loss += loss.item() * len(labels)
-
-        scheduler.step()
-        train_loss /= len(train_loader.dataset)
-
-        model.eval()
-        val_probs, val_y = [], []
-        with torch.no_grad():
-            for imgs, labels in val_loader:
-                imgs = imgs.to(device, non_blocking=True)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    probs = torch.sigmoid(model(imgs))
-                val_probs.extend(probs.float().cpu().numpy())
-                val_y.extend(labels.numpy())
-
-        auc = roc_auc_score(val_y, val_probs)
-        current_lr = optimizer.param_groups[0]["lr"]
-        print(f"Epoch {epoch:03d}/{args.epochs} | LR: {current_lr:.2e} | Train Loss: {train_loss:.4f} | Val AUROC: {auc:.4f}")
-        wandb.log({"epoch": epoch, "lr": current_lr, "train/loss": train_loss, "val/auroc": auc})
-
-        if auc > best_auc:
-            best_auc = auc
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-
-    model.load_state_dict(best_state)
-    model.eval()
-    test_probs, test_y = [], []
-    with torch.no_grad():
-        for imgs, labels in test_loader:
-            imgs = imgs.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                probs = torch.sigmoid(model(imgs))
-            test_probs.extend(probs.float().cpu().numpy())
-            test_y.extend(labels.numpy())
-
-    test_auc = roc_auc_score(test_y, test_probs)
-    print(f"[BrainSegFounder] Best Val AUROC: {best_auc:.4f} | Test AUROC: {test_auc:.4f}")
-    wandb.log({"val/best_auroc": best_auc, "test/auroc": test_auc})
-    wandb.finish()
-
-    np.savez(out_dir / "brainsegfounder_finetune_preds.npz", y_true=np.array(test_y), y_prob=np.array(test_probs))
 
 
 if __name__ == "__main__":
